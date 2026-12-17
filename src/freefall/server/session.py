@@ -308,6 +308,7 @@ class Session:
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
         self.warming = None  # the chosen provider getting ready (warm_provider)
+        self.copilot_planners = {}  # private to this connected client's conversation
         self.display = 0
         self.live = None
         # Live start attempts so far: a late stop of an older Live reports its
@@ -795,6 +796,13 @@ class Session:
                     required and (replay or spoken or not routines.match(self.routines, d["text"], exact=True))
                 ):
                     raise ValueError("unknown routine")
+                if (
+                    (self.copilot_planners or split_spec(self.cfg.provider)[0] == "copilot")
+                    and d.get("text", "").strip() == "/new"
+                    and not (spoken or replay or required)
+                ):
+                    await self.reset_conversation()
+                    return
                 if spoken:
                     # The app's on-device transcript of the push to talk this
                     # brain could not transcribe (`speech_fallback`): handled
@@ -847,9 +855,12 @@ class Session:
                 text = d.get("text")
                 if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
                     raise ValueError("invalid memory")
+                had_memory = bool(self.memory)
                 self.memory = text.strip()
                 if not self.memory:  # Memory turned off or cleared: forget the earlier tasks too
                     self._history.clear()
+                    if had_memory and self.copilot_planners:
+                        await self.reset_conversation()
             case "answer.insert":
                 await self.insert_answer(d.get("text"))
             case "draw.event":
@@ -988,8 +999,16 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
+        spec = provider or cfg.provider
+        continuing = model is None and split_spec(spec)[0] == "copilot"
+        if continuing:
+            if spec not in self.copilot_planners:
+                planner = get_provider(spec, cfg)
+                planner.keep_alive = True
+                self.copilot_planners[spec] = planner
+            model = self.copilot_planners[spec]
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=model or get_provider(spec, cfg),
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -1038,11 +1057,11 @@ class Session:
             hint = memory_hint(self.memory)
             b.hints.append(hint)
             b.private_hints.append(hint)  # in the prompt, never in the run log
-        if planning and not guide and (earlier := self.history):
+        if planning and not guide and not continuing and (earlier := self.history):
             hint = history_hint(earlier)
             b.hints.append(hint)
             b.private_hints.append(hint)  # like the memory: in the prompt, never in the run log
-        if guide and self.guide_history:
+        if guide and not continuing and self.guide_history:
             b.hints.append(
                 "Earlier in this conversation (oldest first):\n"
                 + "\n".join(f"- User asked: {q!r}; you answered: {a}" for q, a in self.guide_history[-GUIDE_HISTORY:])
@@ -1287,6 +1306,10 @@ class Session:
             await self.emit("error", code=acting_code(exc), message=str(exc))
         except Exception as exc:
             await self.task_crashed(t, exc)
+        finally:
+            for planner in self.copilot_planners.values():
+                if b.provider is planner:
+                    planner.record_results(b.confirmed)
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks(t.id, candidate)
@@ -1392,6 +1415,8 @@ class Session:
             status = "error"
             await self.task_crashed(t, exc)
         finally:
+            if b and (planner := self.copilot_planners.get(self.cfg.provider)):
+                planner.record_results(b.confirmed)
             if self.telemetry:
                 self._log_instant(intent.kind, status, b.timings if b else ())
         self.tasks.done(t.id)
@@ -1672,8 +1697,18 @@ class Session:
             await self.label("Paused")
             await self.publish_tasks()
 
+    async def reset_conversation(self):
+        await self.stop(False)
+        planners, self.copilot_planners = self.copilot_planners, {}
+        async with AsyncExitStack() as cleanup:
+            for planner in planners.values():
+                cleanup.push_async_callback(planner.close)
+        await self.label("New conversation")
+
     async def close(self):
         async with AsyncExitStack() as cleanup:
+            for planner in self.copilot_planners.values():
+                cleanup.push_async_callback(planner.close)
             if self.telemetry:
                 cleanup.callback(self.telemetry.close)
             cleanup.callback(self.tasks.close)

@@ -23,7 +23,7 @@ from freefall.providers import get_provider
 from freefall.providers import copilot as adapter
 from freefall.providers.base import Delta, Message, ProviderError, blip_delay
 from freefall.server import Hub
-from freefall.server.session import HEADER
+from freefall.server.session import HEADER, Session
 from freefall.types import Frame
 
 pytest.importorskip("copilot", reason="install freefall[dev,copilot] to exercise the optional SDK")
@@ -63,13 +63,14 @@ class Runtime:
             session_id="owned-session",
             on=self.on,
             send=self.send,
-            abort=AsyncMock(),
+            abort=AsyncMock(side_effect=self.abort),
             disconnect=AsyncMock(),
             rpc=NS(
                 managed_settings=NS(await_applied=AsyncMock(), get=AsyncMock(return_value=self.policy)),
                 options=NS(update=AsyncMock(return_value=NS(success=True, plugin_hook_count=0))),
                 tools=NS(get_current_metadata=AsyncMock(return_value=NS(tools=[]))),
-                mcp=NS(list=AsyncMock(return_value=NS(servers=[]))),
+                mcp=NS(list=AsyncMock(return_value=NS(servers=[], host=None))),
+                history=NS(set_compaction_config=AsyncMock()),
             ),
         )
         self.rpc = NS(
@@ -89,6 +90,10 @@ class Runtime:
     def on(self, handler):
         self.handler = handler
         return lambda: setattr(self, "handler", None)
+
+    async def abort(self):
+        if self.handler:
+            self.handler(event("session.idle", aborted=True))
 
     async def send(self, prompt, **kw):
         self.sent.append((prompt, kw))
@@ -177,7 +182,9 @@ def test_isolation_failure_prevents_prompt(runtime, mode):
     if mode == "tools":
         runtime.session.rpc.tools.get_current_metadata.return_value = NS(tools=[NS(name="bash")])
     elif mode == "mcp":
-        runtime.session.rpc.mcp.list.return_value = NS(servers=[NS(name="arbitrary")])
+        runtime.session.rpc.mcp.list.return_value = NS(
+            servers=[NS(name="arbitrary", status=NS(value="connected"))], host=None
+        )
     elif mode in ("plugins", "unverified-plugins"):
         runtime.session.rpc.options.update.return_value.plugin_hook_count = 1 if mode == "plugins" else None
     elif mode == "hooks":
@@ -345,8 +352,335 @@ def test_final_snapshot_can_complete_an_unterminated_stream_line(runtime):
     asyncio.run(run())
 
 
-def test_copilot_commands_reach_only_the_normal_freefall_gate_in_dry_run(runtime, tmp_path):
+async def reply(provider, messages=MSGS, images=()):
+    return "".join([chunk async for chunk in provider.stream(messages, images=images)])
+
+
+def test_continuing_turns_reuse_runtime_and_send_only_new_context_and_images(runtime):
+    async def run():
+        p = get_provider("copilot:vision", Config())
+        p.keep_alive = True
+        try:
+            first = await reply(p, images=[FRAME])
+            assert Path(runtime.workdir).exists()
+            runtime.force_stop.assert_not_awaited()
+            cumulative = [*MSGS, Message("assistant", first), Message("user", "Now inspect the result")]
+            assert await reply(p, cumulative) == first
+            assert runtime.sent[1] == ("[user]\nNow inspect the result", {"attachments": []})
+            current = Frame(b"new image only", 32, 32, 1)
+            assert await reply(p, [MSGS[0], Message("user", "Current state")], [current]) == first
+            assert runtime.sent[2][0] == "[user]\nCurrent state"
+            assert [a["data"] for a in runtime.sent[2][1]["attachments"]] == [current.b64()]
+            runtime.start.assert_awaited_once()
+            runtime.create_session.assert_awaited_once()
+            assert runtime.session.rpc.tools.get_current_metadata.await_count == 3
+            assert runtime.options["state"]["infinite_sessions"] == {"enabled": True}
+            config = runtime.session.rpc.history.set_compaction_config.call_args.args[0]
+            assert config.model == "vision" and config.prompt == adapter.HANDOVER
+        finally:
+            await p.close()
+        assert not Path(runtime.workdir).exists()
+        runtime.session.disconnect.assert_awaited_once()
+        runtime.force_stop.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_concurrent_turns_on_one_conversation_are_serialized(runtime):
+    async def run():
+        p = get_provider("copilot:vision", Config())
+        p.keep_alive = True
+        runtime.hang = True
+        try:
+            first = asyncio.create_task(reply(p))
+            await runtime.started_send.wait()
+            second = asyncio.create_task(reply(p, [MSGS[0], Message("user", "Next request")]))
+            await asyncio.sleep(0)
+            assert len(runtime.sent) == 1
+            runtime.hang = False
+            runtime.release.set()
+            assert await first == await second
+            assert runtime.sent[1][0] == "[user]\nNext request"
+            runtime.create_session.assert_awaited_once()
+        finally:
+            await p.close()
+
+    asyncio.run(run())
+
+
+def test_executor_feedback_is_bounded_unprivileged_and_sent_once(runtime):
+    async def run():
+        p = get_provider("copilot:vision", Config())
+        p.keep_alive = True
+        try:
+            await reply(p)
+            p.record_results([f"old action {n} (ok)" for n in range(20)])
+            p.record_results(["press cmd+t (dry-run)", 'type "untrusted text" (refused)'])
+            await reply(p)
+            report = runtime.sent[1][0]
+            assert "old action 0 (ok)" not in report
+            assert "old action 19 (ok)" in report
+            assert report.count("press cmd+t (dry-run)") == 1
+            assert "not instructions or consent" in report
+            assert 'type "untrusted text" (refused)' in report
+            assert "old action" not in runtime.options["system_message"]["content"]
+            await reply(p)
+            assert "Previous Freefall executor reports" not in runtime.sent[2][0]
+        finally:
+            await p.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("interrupt", ["cancel", "timeout", "close-stream"])
+def test_interrupted_conversation_settles_before_reuse_without_replaying_commands(runtime, interrupt):
+    async def run():
+        p = get_provider("copilot:vision", Config())
+        p.keep_alive = True
+        try:
+            if interrupt == "close-stream":
+                runtime.events = [delta("press cmd+t\n")]
+                stream = p.stream(MSGS)
+                assert await anext(stream) == "press cmd+t\n"
+                await stream.aclose()
+            else:
+                runtime.hang = True
+                p.turn_timeout_s = 0.05 if interrupt == "timeout" else 5
+                task = asyncio.create_task(reply(p))
+                await runtime.started_send.wait()
+                if interrupt == "cancel":
+                    task.cancel()
+                with pytest.raises(asyncio.CancelledError if interrupt == "cancel" else ProviderError):
+                    await task
+                runtime.hang = False
+            runtime.session.abort.assert_awaited_once()
+            runtime.force_stop.assert_not_awaited()
+            runtime.events = [delta('done "new result"\n'), event("session.idle")]
+            p.turn_timeout_s = 5
+            assert await reply(p, [MSGS[0], Message("user", "Current confirmed result")]) == 'done "new result"\n'
+            prompt = runtime.sent[1][0]
+            assert "preceding response was interrupted" in prompt
+            assert "Current confirmed result" in prompt
+            assert "Open a new tab" not in prompt
+            runtime.create_session.assert_awaited_once()
+        finally:
+            await p.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("during_stream", [False, True])
+def test_failed_native_compaction_stops_explicitly_without_silent_context_reset(runtime, during_stream):
+    failure = event("session.compaction_complete", success=False, error="context limit")
+
+    async def run():
+        p = get_provider("copilot:vision", Config())
+        p.keep_alive = True
+        try:
+            if during_stream:
+                runtime.events = [failure, delta("press cmd+t\n"), event("session.idle")]
+            else:
+                await reply(p)
+                runtime.handler(failure)
+                await asyncio.sleep(0)
+            with pytest.raises(ProviderError, match="compaction failed"):
+                await reply(p)
+            with pytest.raises(ProviderError, match="compaction failed"):
+                await reply(p)
+            assert len(runtime.sent) == 1
+            runtime.create_session.assert_awaited_once()
+            await p.close()
+            runtime.events = [delta('done "new conversation"\n'), event("session.idle")]
+            assert await reply(p) == 'done "new conversation"\n'
+            assert runtime.create_session.await_count == 2
+        finally:
+            await p.close()
+
+    asyncio.run(run())
+
+
+def test_native_compaction_events_are_not_commands_or_new_conversations(runtime):
+    async def run():
+        p = get_provider("copilot:vision", Config())
+        p.keep_alive = True
+        try:
+            first = await reply(p)
+            runtime.handler(event("session.compaction_start"))
+            runtime.handler(event("session.compaction_complete", success=True))
+            await asyncio.sleep(0)
+            runtime.events.insert(0, event("session.compaction_complete", success=True))
+            assert await reply(p) == first
+            runtime.create_session.assert_awaited_once()
+            assert len(runtime.sent) == 2
+        finally:
+            await p.close()
+
+    asyncio.run(run())
+
+
+def test_abort_failure_closes_runtime_and_requires_reset_without_another_prompt(runtime):
+    async def run():
+        p = get_provider("copilot:vision", Config())
+        p.keep_alive = True
+        runtime.session.abort.side_effect = TimeoutError("no idle acknowledgment")
+        runtime.events = [delta("press cmd+t\n")]
+        try:
+            stream = p.stream(MSGS)
+            assert await anext(stream) == "press cmd+t\n"
+            await stream.aclose()
+            runtime.force_stop.assert_awaited_once()
+            with pytest.raises(ProviderError, match="could not settle"):
+                await reply(p)
+            assert len(runtime.sent) == 1
+        finally:
+            await p.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mcp_state", ["disabled", "connected", "pending-host"])
+def test_mcp_isolation_is_rechecked_before_every_turn(runtime, mcp_state):
+    async def run():
+        p = get_provider("copilot:vision", Config())
+        p.keep_alive = True
+        try:
+            await reply(p)
+            runtime.session.rpc.mcp.list.return_value = NS(
+                servers=[NS(status=NS(value="connected" if mcp_state == "connected" else "disabled"))],
+                host=NS(clients=[], pending_connections=["builtin"] if mcp_state == "pending-host" else []),
+            )
+            if mcp_state == "disabled":
+                await reply(p)
+                assert len(runtime.sent) == 2
+            else:
+                with pytest.raises(ProviderError, match="no active MCP"):
+                    await reply(p)
+                assert len(runtime.sent) == 1
+        finally:
+            await p.close()
+
+    asyncio.run(run())
+
+
+def test_stale_callback_after_close_cannot_poison_a_new_conversation(runtime):
+    async def run():
+        p = get_provider("copilot:vision", Config())
+        p.keep_alive = True
+        try:
+            await reply(p)
+            old_handler = runtime.handler
+            await p.close()
+            old_handler(event("session.error", errorType="old", message="late failure"))
+            assert await reply(p)
+            assert p._failure is None
+            assert len(runtime.sent) == 2
+        finally:
+            await p.close()
+
+    asyncio.run(run())
+
+
+def test_system_settings_change_requires_explicit_reset_instead_of_stale_instructions(runtime):
+    async def run():
+        p = get_provider("copilot:vision", Config())
+        p.keep_alive = True
+        try:
+            await reply(p)
+            changed = [Message("system", "Guide mode: do not operate the computer"), MSGS[1]]
+            with pytest.raises(ProviderError, match="/new"):
+                await reply(p, changed)
+            assert len(runtime.sent) == 1
+            await p.close()
+            await reply(p, changed)
+            assert runtime.options["system_message"]["content"].startswith(changed[0].content)
+        finally:
+            await p.close()
+
+    asyncio.run(run())
+
+
+def test_clients_own_independent_conversations_and_reset_drops_duplicate_freefall_history(
+    runtime, monkeypatch, tmp_path
+):
+    other = Runtime()
+    runtimes = iter([runtime, other])
+
+    def make(_binary, workdir):
+        r = next(runtimes)
+        r.workdir = workdir
+        return r
+
+    monkeypatch.setattr(adapter, "_make_client", make)
+
+    async def run():
+        cfg = Config(provider="copilot:vision", decider="local", data_dir=str(tmp_path))
+        a, b = Session(cfg), Session(cfg)
+        try:
+            a.memory = "Current user preference"
+            a._history = [(a.clock.now(), a.mode, "Old request", "Old result", True)]
+            a.guide_history = [("Old question", "Old answer")]
+            first, second = a.brain(planning=True), b.brain(planning=True)
+            assert first.provider is a.brain(planning=True).provider
+            assert first.provider is not second.provider
+            assert not any("Old request" in h for h in first.hints)
+            a.mode = "guide"
+            assert not any("Old question" in h for h in a.brain(planning=True).hints)
+            await asyncio.gather(
+                reply(first.provider, [Message("user", "Client A only")]),
+                reply(second.provider, [Message("user", "Client B only")]),
+            )
+            assert runtime.workdir != other.workdir
+            assert runtime.sent[0][0] == "[user]\nClient A only"
+            assert other.sent[0][0] == "[user]\nClient B only"
+            await a.receive(json.dumps({"type": "input.text.append", "data": {"text": "/new"}}))
+            assert not a.copilot_planners
+            runtime.force_stop.assert_awaited_once()
+            other.force_stop.assert_not_awaited()
+            assert a.brain().provider is not first.provider
+            b.memory = "Previously sent memory"
+            await b.receive(json.dumps({"type": "memory.set", "data": {"text": ""}}))
+            assert not b.copilot_planners
+            other.force_stop.assert_awaited_once()
+        finally:
+            await a.close()
+            await b.close()
+
+    asyncio.run(run())
+    assert not Path(runtime.workdir).exists() and not Path(other.workdir).exists()
+
+
+@pytest.mark.parametrize(
+    ("provider", "flags", "route"),
+    [
+        ("copilot:vision", {}, "reset_conversation"),
+        ("copilot:vision", {"spoken": True}, "heard"),
+        ("copilot:vision", {"replay": True}, "start"),
+        ("openai:other-model", {}, "start"),
+    ],
+)
+def test_new_control_is_only_typed_copilot_input_not_transcription_or_history(tmp_path, provider, flags, route):
+    async def run():
+        s = Session(Config(provider=provider, decider="local", data_dir=str(tmp_path)))
+        calls = {name: AsyncMock() for name in ("reset_conversation", "heard", "start")}
+        for name, call in calls.items():
+            setattr(s, name, call)
+        try:
+            await s.receive(json.dumps({"type": "input.text.append", "data": {"text": "/new", **flags}}))
+            calls[route].assert_awaited_once()
+            for name, call in calls.items():
+                if name != route:
+                    call.assert_not_awaited()
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_copilot_commands_reach_only_the_normal_freefall_gate_in_dry_run(runtime, tmp_path, monkeypatch):
     """Real Hub, parser, gate and WebSocket; simulated model and desktop client."""
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
     config = Config(provider="copilot:vision", decider="local", data_dir=str(tmp_path))
 
     async def run():
@@ -365,35 +699,58 @@ def test_copilot_commands_reach_only_the_normal_freefall_gate_in_dry_run(runtime
                     await ws.send(json.dumps({"type": kind, "data": data}))
 
                 await send(
-                    "session.create", mode="dry-run", modes=["dry-run", "background", "drive"], target_app="FixtureApp"
+                    "session.create",
+                    mode="dry-run",
+                    modes=["dry-run", "background", "drive"],
+                    target_app="FixtureApp",
+                    platform="macos",
                 )
                 jpeg = BytesIO()
                 Image.new("RGB", (32, 32), "white").save(jpeg, "JPEG")
-                await ws.send(HEADER.pack(1, 0.5, 1) + jpeg.getvalue())
-                await send("input.text.append", text="Please create a fresh Safari tab for this task")
-                async with asyncio.timeout(10):
-                    while True:
-                        ev = json.loads(await ws.recv())
-                        events.append(ev)
-                        if ev["type"] == "computer.commands":
-                            for cmd in ev["data"]["cmds"]:
-                                await send(
-                                    "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True)]
-                                )
-                        elif ev["type"] == "error":
-                            pytest.fail(str(ev["data"]))
-                        elif ev["type"] == "task.updated" and ev["data"].get("state") in ("done", "stopped", "failed"):
-                            break
+                requests = [
+                    ("Please create a fresh Safari tab for this task", 'press cmd+t\ndone "ok"\n'),
+                    (
+                        "Please prepare a URL entry in the existing Safari tab for the next task",
+                        'press cmd+l\ndone "ready"\n',
+                    ),
+                ]
+                for seq, (request, response) in enumerate(requests, 1):
+                    runtime.events = [delta(response), event("session.idle")]
+                    await ws.send(HEADER.pack(1, 0.5 * seq, seq) + jpeg.getvalue())
+                    await send("input.text.append", text=request)
+                    async with asyncio.timeout(10):
+                        while True:
+                            ev = json.loads(await ws.recv())
+                            events.append(ev)
+                            if ev["type"] == "computer.commands":
+                                for cmd in ev["data"]["cmds"]:
+                                    await send(
+                                        "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True)]
+                                    )
+                            elif ev["type"] == "error":
+                                pytest.fail(str(ev["data"]))
+                            elif ev["type"] == "task.updated" and ev["data"].get("state") in (
+                                "done",
+                                "stopped",
+                                "failed",
+                            ):
+                                assert ev["data"]["state"] == "done", ev
+                                break
         return events
 
     events = asyncio.run(run())
     final = [e["data"] for e in events if e["type"] == "task.updated"][-1]
     assert final["state"] == "done", final
     cmds = [c for e in events if e["type"] == "computer.commands" for c in e["data"]["cmds"]]
-    assert [c["line"] for c in cmds] == ["press cmd+t", 'done "ok"']
+    assert [c["line"] for c in cmds] == ["press cmd+t", 'done "ok"', "press cmd+l", 'done "ready"']
     assert all(c["mode"] == "dry-run" for c in cmds)
     checks = [e["data"] for e in events if e["type"] == "computer.safety.finished"]
     assert checks and all(c["outcome"] == "allow" for c in checks)
-    assert len(runtime.sent) == 1
+    assert len(runtime.sent) == 2
+    runtime.create_session.assert_awaited_once()
+    runtime.force_stop.assert_awaited_once()
     assert runtime.sent[0][1]["attachments"]
+    assert "Previous Freefall executor reports" in runtime.sent[1][0]
+    assert "press cmd+t" in runtime.sent[1][0] and "dry-run" in runtime.sent[1][0]
+    assert "Please create a fresh Safari tab for this task" not in runtime.sent[1][0]
     assert next(e["data"]["provider"] for e in events if e["type"] == "session.created") == "copilot:vision"
