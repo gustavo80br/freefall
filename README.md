@@ -414,6 +414,8 @@ Streaming, Dry-run, Background, Drive, Guide and global shortcuts continue throu
 
 **Voice is separate.** Copilot does not implement Gemini Live or OpenAI Realtime, hosted transcription or hosted speech synthesis. Existing voice/Live preferences are not changed. For no extra API subscription, explicitly select a local speech model or `whisper-local` in Voice and macOS/on-device spoken replies; local Whisper needs its server running. Use `--decider local` for offline safety decisions, or opt into `--decider structured:copilot:<model>` for JSON decisions through the same subscription. Existing saved API-key services remain available if you choose them.
 
+If Settings > Voice offers only **Cloud / configured service**, that is the speech-to-text selector, not Copilot. Only downloaded local models appear there. Source environments on Python 3.11 cannot run the bundled speech engine: it requires Python 3.12 or 3.13 plus `.[local-stt]` and a model download (Whisper Small: 250 MB; Parakeet v3: 670 MB; engine about 121 MB, plus Python/dependencies). Create a separate environment rather than deleting the working Copilot environment. The **Voice stays on this Mac** switch instead selects an external Whisper server at `127.0.0.1:8178`; it does not install or start one. With a manually started brain, app selections do not change its STT: update that brain's explicit config/`--stt` and restart it yourself. A reported local configuration does not prove that the local recognizer is ready.
+
 #### Build and try a separate app without replacing the installed app
 
 Do not run `scripts/install.sh` or copy anything over `/Applications/Freefall.app`. Build ad hoc, then give the test copy its own bundle identifier so its preferences and macOS permissions are separate:

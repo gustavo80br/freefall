@@ -28,6 +28,31 @@ import Testing
         for _ in 0..<500 where !done() { try? await Task.sleep(nanoseconds: 20_000_000) }
     }
 
+    @Test func externalLocalSpeechIsNotMislabeledCloudOrPromisedReady() {
+        let state = onboardingState()
+        state.autoStartBrain = false
+        state.brainReportsVoiceLocal = true
+        let section = SpeechRecognitionSection(state: state)
+        #expect(section.serviceLabel == "Configured local service")
+        #expect(section.note.contains("not readiness"))
+        #expect(!section.note.contains("Your voice goes to a cloud service"))
+        state.brainReportsVoiceLocal = nil
+        #expect(section.note.contains("external brain"))
+        #expect(section.note.contains("--stt"))
+    }
+
+    @Test func localWhisperSettingExplainsThatItDoesNotStartAServer() {
+        let state = onboardingState()
+        state.autoStartBrain = true
+        state.brainReportsVoiceLocal = nil
+        state.voiceLocal = true
+        let section = SpeechRecognitionSection(state: state)
+        #expect(section.serviceLabel == "Configured local service")
+        #expect(section.note.contains("does not install or start"))
+        state.voiceLocal = false
+        #expect(section.note.contains("not speech to text"))
+    }
+
     @Test func installReportsProgressAndHandsBackTheReadyModel() async throws {
         let m = try models("""
         case "$2" in

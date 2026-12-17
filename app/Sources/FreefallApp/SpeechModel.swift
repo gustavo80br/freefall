@@ -121,23 +121,27 @@ struct SpeechRecognitionSection: View {
     var body: some View {
         Section(header: FormHeader("Speech recognition")) {
             Picker("Understand speech with", selection: $state.speechModel) {
-                Text("Cloud").tag("")
+                Text(serviceLabel).tag("")
                 ForEach(LocalSpeechModel.all.filter { models.state($0.id) == .ready || $0.id == state.speechModel }) {
                     Text($0.name + " (on this Mac)").tag($0.id)
                 }
             }
             Text(note).font(T.callout).foregroundStyle(P.ink2)
+            if !state.autoStartBrain {
+                Text("This app is connected to a separately started brain. Change its --stt option or config file and restart that brain to change speech recognition. The choices below inspect this app's local Python installation, not the connected brain.")
+                    .font(T.callout).foregroundStyle(P.ink2)
+            }
         }
         .onAppear { models.refresh() }
         Section(header: FormHeader("Models on this Mac")) {
             if models.available {
                 if models.needsRuntime {
-                    Text("On-device speech is not part of this brain. Freefall.dmg includes it; for a source install with Python 3.12 or 3.13, run in the Freefall folder: make app")
+                    Text("The local Python installation has no speech runtime. In a separate Python 3.12 or 3.13 environment, install Freefall's [local-stt] extra, then download a model below. This does not require a cloud API key.")
                         .font(T.callout).foregroundStyle(P.ink2)
                 }
                 ForEach(LocalSpeechModel.all) { row($0) }
             } else {
-                Text("On-device speech needs Python 3.12 or 3.13. Install Python 3.13, delete the .venv folder in the Freefall folder, then run: make app")
+                Text("No downloadable speech models are available with this Python installation. They require Python 3.12 or 3.13 and Freefall's [local-stt] extra. Create a separate environment; you do not need to delete the current one. Alternatively, configure a local Whisper server with Voice stays on this Mac.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
         }
@@ -173,9 +177,23 @@ struct SpeechRecognitionSection: View {
         }
     }
 
+    var serviceLabel: String {
+        state.brainReportsVoiceLocal == true || state.voiceLocal ? "Configured local service" : "Cloud / configured service"
+    }
+
     var note: String {
-        state.speechModel.isEmpty
-            ? "Your voice goes to a cloud service. Download a model below (from Hugging Face) to transcribe on this Mac instead, with no key."
-            : "Used for the talk keys. Your voice stays on this Mac; the text of what you say still goes to your model. Live mode stays off while a model here is in use, because it streams your voice to its model."
+        if state.brainReportsVoiceLocal == true {
+            return "The connected brain is configured for local speech recognition. This reports its configuration, not readiness: a local Whisper server must be running, or its on-device speech model must be installed. Copilot handles the text after transcription, not the microphone audio."
+        }
+        if !state.autoStartBrain {
+            return "Speech recognition is controlled by the external brain. This selector alone does not tell you where it sends audio; check that brain's --stt option or config."
+        }
+        if !state.speechModel.isEmpty {
+            return "Used for the talk keys. Your voice stays on this Mac; the text of what you say still goes to your model. Live mode stays off while a model here is in use, because it streams your voice to its model."
+        }
+        if state.voiceLocal {
+            return "Uses a Whisper server on 127.0.0.1:8178. Turning this on does not install or start that server. No audio is sent to a cloud service by this speech setting."
+        }
+        return "Uses the brain's configured speech service, which may need its own API key. Copilot is a text/image model, not speech to text. Download a model below to transcribe on this Mac instead."
     }
 }
