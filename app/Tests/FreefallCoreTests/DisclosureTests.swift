@@ -3,6 +3,15 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct DisclosureTests {
+    @Test func copilotNamesTheServiceAndRoutedModelRecipient() {
+        let recipient = "GitHub Copilot (GitHub/Microsoft and the selected model provider)"
+        #expect(Disclosure.plannerName(provider: "GitHub Copilot", model: "default") == recipient)
+        #expect(Disclosure.recipient(spec: "structured:copilot:some-model") == recipient)
+        #expect(Disclosure.recipients(provider: "GitHub Copilot", liveProvider: nil, openAIKey: false) == [recipient])
+        #expect(Disclosure.recipients(provider: "GitHub Copilot", liveProvider: "gemini-live:x", openAIKey: true)
+            == [recipient, "Google", "OpenAI"])
+    }
+
     @Test func firstRunTextNamesTheProvider() {
         #expect(Disclosure.firstRun(recipients: ["OpenAI"])
             == "Freefall sends your screen, your voice and the text of the app you are using to OpenAI, while it is running.")

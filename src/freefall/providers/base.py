@@ -12,7 +12,8 @@ Adapter conventions (all providers, including the OpenAI ones):
 - Set `self.timing` (a `StreamTiming`) at the start of every `stream()` call so
   the brain can split transport time from inference time. Optional: the brain
   falls back to first-token time if it is missing.
-- Use httpx directly. No vendor SDKs.
+- Use httpx directly. No vendor SDKs, except the optional official Copilot SDK:
+  it keeps subscription authentication inside the CLI and owns its protocol/lifecycle.
 - Never log or raise with the API key in the message.
 - An adapter that can see the same text twice (a retried turn, a reconnect
   that resends, a tool call delivered again) yields `Delta`s: text with its

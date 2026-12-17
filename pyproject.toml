@@ -75,6 +75,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Optional official Copilot protocol/lifecycle support; never downloads a runtime.
+copilot = ["microsoft-copilot-sdk==2.0.15", "python-dateutil==2.9.0.post0", "six==1.17.0"]
 # Live microphone input. Not needed for --voice-file.
 voice = ["sounddevice==0.5.6"]
 # On-device speech-to-text (audio/local_speech.py), about 121 MB. Not in the

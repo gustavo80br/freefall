@@ -186,6 +186,12 @@ struct SettingsView: View {
             }
             ModelPicksNote(provider: state.provider, model: state.model)
             ChatGPTPlanRow(state: state)
+            if BrainLaunch.provider(named: state.provider).vendor == "copilot" {
+                Text("Uses your signed-in Copilot CLI, not an API key. Install Freefall's optional [copilot] extra, then run freefall copilot-models to find an available vision model and enter its exact ID above. “default” picks the first available vision model; its identity and cost can change. Screenshots and app text go through GitHub/Microsoft to the selected model provider. Copilot subscription limits and charges apply.")
+                    .font(T.callout).foregroundStyle(P.ink2).textSelection(.enabled)
+                Text("Voice and Live keep their current settings. For no additional API keys, choose local speech-to-text in Voice and On this Mac for spoken replies. Copilot does not provide Freefall's realtime Live protocol.")
+                    .font(T.callout).foregroundStyle(P.ink2)
+            }
         }
     }
 

@@ -147,7 +147,7 @@ flowchart LR
 
 - **Native macOS app.** A menu-bar app with push to talk (hold the talk shortcut, ⌃Space by default), an on-screen companion that shows where it is about to act, and four input modes: Dry-run, Background (works inside another app while your pointer stays put), Drive, and Guide (explains, points and draws, never acts). See [The macOS app](#the-macos-app).
 - **Spoken replies, off by default.** Answers are written on screen. Turn on Speak replies (Settings > Voice) and every reply is spoken as it arrives, on your Mac with no key and no network. An OpenAI voice is optional. The talk shortcut (⌃Space by default) or Esc stops it at once.
-- **Any model.** One `vendor:model` string picks the planner: OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio, vLLM or any OpenAI-compatible server. Or your ChatGPT plan, with no API key, through the Codex CLI you already signed in with. No vendor SDKs; every adapter is a thin HTTP client.
+- **Any model.** One `vendor:model` string picks the planner: OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio, vLLM or any OpenAI-compatible server. Or your ChatGPT or GitHub Copilot plan, with no API key, through its signed-in CLI. HTTP adapters need no vendor SDK; the optional Copilot integration uses the official SDK for authentication, protocol and process lifecycle.
 - **Continuous screen.** ScreenCaptureKit capture that only sends changed frames, downscaled and timestamped. Retina and multi-display aware. Hide any app from capture with `--exclude-app <bundle id>`.
 - **Voice in.** Live microphone or a WAV file. Partial transcripts are checked while you speak, and the agent starts as soon as the request is complete.
 - **Voice that stays on your Mac.** `--stt whisper-local` (Settings > Voice > "Voice stays on this Mac") turns speech into text on a local Whisper server on 127.0.0.1; other hosts, redirects and proxies are refused. See [Voice that stays on your Mac](#voice-that-stays-on-your-mac).
@@ -389,6 +389,62 @@ Run `freefall serve` with the app connected and the MCP server drives the app th
 | `deepseek:<model>` | DeepSeek Chat Completions, streamed with thinking off, e.g. `deepseek:deepseek-flash` (`deepseek-v4-pro` cannot read images) |
 | `ollama:<model>`, `lmstudio:<model>`, `vllm:<model>`, `openai-compatible:<model>` | local or self-hosted servers |
 | `chatgpt:` or `chatgpt:<model>` | your ChatGPT plan, no API key: runs the Codex CLI you installed and signed in with (`codex login`), locked down (no shell, apps, web search or MCP servers, read-only, ephemeral) to one tool that returns command lines. In the app: Settings > Models > Use my ChatGPT plan |
+| `copilot:<model>` or `copilot:default` | your GitHub Copilot subscription through the installed, signed-in official CLI; optional source-install extra, macOS only. Settings > Models > GitHub Copilot. See below |
+
+### GitHub Copilot subscription (macOS)
+
+The optional [official SDK](https://github.com/microsoft/copilot-sdk) talks to your installed Copilot CLI over stdio. The CLI uses its own existing login; Freefall never extracts credentials or uses private inference endpoints. No OpenAI, Anthropic, Gemini or GitHub API key is needed for this planner.
+
+From this checkout, with Python 3.11+:
+
+```bash
+python3.11 -m venv .venv                       # skip if this checkout already has its venv
+.venv/bin/python -m pip install -e '.[copilot]'
+.venv/bin/freefall copilot-models              # account model IDs and vision support; no inference
+.venv/bin/freefall copilot-models --json
+```
+
+Install the official CLI separately if needed; if you already use it signed in, no new login is necessary. Otherwise run `copilot login` yourself in Terminal. Tested with CLI **1.0.127**, SDK **2.0.15** and SDK protocol **4**. Older CLI/protocol versions are refused; later CLI versions must support protocol 4 and confirm the same isolation checks. Freefall neither downloads nor updates the runtime. An absolute `copilot_bin = "/opt/homebrew/bin/copilot"` in an explicitly selected config (or `FREEFALL_COPILOT_BIN`) can select a trusted installation when the app's PATH differs.
+
+Choose an exact vision-capable ID from `copilot-models`, or `copilot:default` to select the **first allowed vision model in the account catalog**. That ordering, available models and charges can change; choose an exact ID for predictable routing. Model availability is checked before each request; screenshots are refused rather than silently discarded if vision, MIME type, size or image-count limits do not fit. `FREEFALL_PROVIDER=copilot:default freefall doctor` checks the catalog; adding `--ping --ping-spec copilot:default` makes a short inference request, subject to your subscription usage.
+
+Only assistant text is streamed into Freefall's existing parser, safety gate and executor. Copilot gets no tools or MCP servers; discovery, custom instructions, skills, agents, plugins, extensions, hooks and session memory are disabled. The adapter checks the resulting tool/MCP/plugin catalogs before sending any prompt, rejects unsupported managed policies/hooks, and keeps managed model and permission policies enforced. It stops on retries, tool events, divergent replies or a second answer rather than risking duplicate desktop commands. Cancellation aborts the owned session and stops its dedicated runtime. Session workspace/files are temporary and removed on exit; the CLI still uses its official identity store and may write its own runtime logs. This is inference-only configuration, **not an OS sandbox**: only run a trusted official CLI.
+
+Streaming, Dry-run, Background, Drive, Guide and global shortcuts continue through the existing Freefall code. The SDK has no hard `max_tokens` option: Freefall's reply budget is an instruction, not a server-enforced token cap. Account permissions, quotas, model multipliers, billing and GitHub/model-provider data policies still apply. Screen frames, app text and task instructions go through **GitHub/Microsoft and the selected model provider**.
+
+**Voice is separate.** Copilot does not implement Gemini Live or OpenAI Realtime, hosted transcription or hosted speech synthesis. Existing voice/Live preferences are not changed. For no extra API subscription, explicitly select a local speech model or `whisper-local` in Voice and macOS/on-device spoken replies; local Whisper needs its server running. Use `--decider local` for offline safety decisions, or opt into `--decider structured:copilot:<model>` for JSON decisions through the same subscription. Existing saved API-key services remain available if you choose them.
+
+#### Build and try a separate app without replacing the installed app
+
+Do not run `scripts/install.sh` or copy anything over `/Applications/Freefall.app`. Build ad hoc, then give the test copy its own bundle identifier so its preferences and macOS permissions are separate:
+
+```bash
+FREEFALL_CONFIG=debug FREEFALL_SIGNING=adhoc FREEFALL_LOCAL_SIGN=0 FREEFALL_SIGN_ID= app/scripts/bundle.sh
+ditto app/build/Freefall.app app/build/Freefall-Copilot.app
+plutil -replace CFBundleIdentifier -string ai.freefall.copilot.dev app/build/Freefall-Copilot.app/Contents/Info.plist
+codesign --force --options runtime --entitlements app/Resources/Freefall.entitlements --sign - app/build/Freefall-Copilot.app
+codesign --verify --strict app/build/Freefall-Copilot.app
+```
+
+The bundle uses this checkout's Python environment, not a bundled Copilot installation. An older installation's `brain.json` takes precedence during automatic brain discovery. Avoid changing that file: start this checkout's brain yourself on a spare port, using a separate explicit config, for example `/absolute/path/copilot-test.toml`:
+
+```toml
+provider = "copilot:default"
+decider = "local"
+stt = "whisper-local"
+data_dir = "/absolute/path/copilot-test-data"
+```
+
+```bash
+.venv/bin/freefall serve --config /absolute/path/copilot-test.toml --host 127.0.0.1 --port 8766
+# In a second terminal; launch only when ready for the normal permission/disclosure flow:
+app/build/Freefall-Copilot.app/Contents/MacOS/Freefall -autoStartBrain NO \
+  -brainURL ws://127.0.0.1:8766/v1/session -provider "GitHub Copilot" -model default -mode dry-run
+```
+
+These launch arguments override settings for that invocation. Do not run both apps together: they share shortcut bindings and can contend for the same keys. Start with a typed task in Dry-run; allow screen/accessibility/microphone permissions only when you decide to test those features. This build is not notarized or a self-contained DMG; it needs the checkout and `.venv`. Ad-hoc rebuilds can require new permission grants. Existing task history files and Keychain services are still shared by the app code, so a separate bundle ID is **not** a separate user profile.
+
+### Decision models and speech
 
 Decision models (`--decider`): `openai:gpt-6-luna` (OpenAI Decisions API), `structured:<provider string>` (JSON answers from any provider above), `jev` (TypeSafe), `jev:openrouter:typesafe/jev-1.14` (Jev through OpenRouter's Decisions API, same OpenRouter key as the planner), `nemotron` (NVIDIA Nemotron 3.5 Decision 8B on your own vLLM or SGLang server, no key, text only: frames are not sent, the safety gate keeps its offline check as a floor, a malformed or empty reply asks instead of running, and Live mode's `check` tool and MCP `decide` do not work; `FREEFALL_NEMOTRON_BASE_URL`, default `http://127.0.0.1:8000/v1`), `local` (offline heuristics, used when no key is set).
 
@@ -501,7 +557,7 @@ The Windows and Linux previews do the same in the terminal. A run with `--text` 
 
 | Who gets it | What | How often |
 |---|---|---|
-| Your model (OpenRouter, OpenAI, Anthropic, Google, DeepSeek) | Newest frame, task, accessibility text, your notes for the app in use | Once per planning turn |
+| Your model (OpenRouter, OpenAI, Anthropic, Google, DeepSeek; GitHub/Microsoft and the selected provider for Copilot) | Newest frame, task, accessibility text, your notes for the app in use | Once per planning turn |
 | Live model (Google by default, or OpenAI) | Voice and screen | While Live is on: about 1 frame a second while you talk |
 | DeepSeek, if it is your model, no OpenAI key is saved and no speech model on this Mac is selected | Push-to-talk audio | Per push to talk |
 | OpenAI, if its key is saved | Push-to-talk audio, unless a speech model on this Mac is selected; the action and frame for the safety check | Per push to talk; per click or typed text |

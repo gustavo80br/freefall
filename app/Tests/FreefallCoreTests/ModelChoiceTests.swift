@@ -53,6 +53,14 @@ import Testing
         #expect(ModelChoice.offer(provider: "Local", chatgpt: .missing, keySaved: noKeys) == nil)
     }
 
+    @Test func copilotUsesSubscriptionWithoutChangingExecutionModes() {
+        #expect(BrainLaunch.spec(provider: "GitHub Copilot", model: "") == "copilot:default")
+        #expect(BrainLaunch.provider(named: "GitHub Copilot").keyAccount == nil)
+        #expect(!ModelChoice.needsRealModel(provider: "GitHub Copilot", keySaved: noKeys))
+        #expect(BrainLaunch.effectiveMode(requested: .drive, provider: "GitHub Copilot", driveConsent: false) == .background)
+        #expect(BrainLaunch.effectiveMode(requested: .guide, provider: "GitHub Copilot", driveConsent: true) == .guide)
+    }
+
     @Test func savingAKeyLeavesTheDemoModel() {
         #expect(ModelChoice.providerAfterSavingKey(current: "Demo", account: "ANTHROPIC_API_KEY") == "Anthropic")
         #expect(ModelChoice.providerAfterSavingKey(current: "Demo", account: "OPENAI_API_KEY") == "OpenAI")

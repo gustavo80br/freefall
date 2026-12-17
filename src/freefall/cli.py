@@ -129,6 +129,7 @@ def _key_vendor(spec: str) -> str | None:
         "whisper-local",
         "chatgpt",
         "codex",
+        "copilot",
         "parakeet",
         "canary",
         "whisper",
@@ -279,11 +280,12 @@ def _ping_specs(cfg: Config) -> list[str]:
 
     # Match adapters, not keys: Gemini Live shares a key with the text adapter.
     selected, _ = split_spec(cfg.provider)
-    return [
+    specs = [
         cfg.provider if VENDORS.get(selected) == VENDORS[vendor] else default
         for vendor, default in DEFAULT_PING_MODELS.items()
         if cfg.api_key(vendor)
     ]
+    return specs + ([cfg.provider] if selected == "copilot" else [])
 
 
 async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
@@ -623,6 +625,12 @@ def _model_fixes(
 def doctor_notes(cfg: Config) -> list[str]:
     """Things that work but could be better. Not problems."""
     notes = []
+    if split_spec(cfg.provider)[0] == "copilot":
+        notes.append(
+            "Copilot replaces text/screenshot inference only. Subscription usage/overages apply. "
+            "Voice and Live keep their existing providers: choose local speech-to-text in Settings > Voice "
+            "(or --stt whisper-local) and local TTS to avoid separate API keys. Live is not a Copilot protocol."
+        )
     if not _vendor_has_key(cfg, cfg.decider):
         # The variable this checker reads (GEMINI_API_KEY for gemini-decision).
         vendor = _key_vendor(cfg.decider) or "openai"
@@ -753,6 +761,27 @@ def agent_accounts_check(detect=None) -> list[str]:
     return accounts.summary((detect or accounts.detect)())
 
 
+def cmd_copilot_models(args) -> int:
+    from .providers.base import ProviderError
+    from .providers.copilot import list_models
+
+    try:
+        models = asyncio.run(list_models(_config_from_args(args)))
+    except ProviderError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc), "models": []}))
+        else:
+            print_report(f"Copilot: {exc}")
+        return 1
+    if args.json:
+        print(json.dumps({"ok": True, "models": models}))
+    else:
+        print("Copilot account models (no inference request; subscription usage applies when you run a task):")
+        for model in models:
+            print(f"  copilot:{model['id']}  {'vision' if model['vision'] else 'text only'}")
+    return 0
+
+
 def _port_open(host: str, port: int) -> bool:
     import socket
 
@@ -844,6 +873,25 @@ def cmd_doctor(args) -> int:
     print_report(f"Voice (speech-to-text): {voice_line}", rest="  ")
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print_report(f"ChatGPT plan: {plan_line}", rest="  ")
+    copilot_fix = None
+    copilot_ready = False
+    if split_spec(cfg.provider)[0] == "copilot":
+        from .providers.base import ProviderError
+        from .providers.copilot import list_models
+
+        try:
+            models = asyncio.run(list_models(cfg))
+            requested = split_spec(cfg.provider)[1]
+            selected = next((m for m in models if m["id"] == requested or requested == "default" and m["vision"]), None)
+            copilot_ready = bool(selected and selected["vision"])
+            if not copilot_ready:
+                copilot_fix = "Select an available vision model from `freefall copilot-models` for screenshot tasks."
+            print_report(
+                f"Copilot: {len(models)} account models; selected model vision-ready: {copilot_ready}", rest="  "
+            )
+        except ProviderError as exc:
+            copilot_fix = str(exc)
+            print_report(f"Copilot: {exc}", rest="  ")
     print_report("Agent CLIs signed in on this Mac (their own status command only):")
     for line in agent_accounts_check():
         print_report(line, first="  ", rest="    ")
@@ -851,6 +899,8 @@ def cmd_doctor(args) -> int:
     up = _local_up(local)
     if "signed in with ChatGPT" in plan_line:
         up.add("chatgpt")  # the user's ChatGPT plan is a usable model with no key
+    if copilot_ready:
+        up.add("copilot")
     fixes = app_fixes + doctor_fixes(perms, keys, up, cfg, _host_app(), selection, app_installed=has_app)
     if has_app:
         # Not fixes: turning these on helps only `freefall run` in this terminal, never Freefall.app.
@@ -864,6 +914,8 @@ def cmd_doctor(args) -> int:
         fixes.append(voice_fix)
     if plan_fix:
         fixes.append(plan_fix)
+    if copilot_fix:
+        fixes.append(copilot_fix)
     for note in doctor_notes(cfg):
         print()
         print_report(f"Note: {note}", rest="  ")
@@ -1593,6 +1645,12 @@ def build_parser() -> argparse.ArgumentParser:
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
     notes.set_defaults(func=cmd_notes)
+    copilot_models = sub.add_parser(
+        "copilot-models", help="list account Copilot models and vision support; no inference"
+    )
+    copilot_models.add_argument("--config", help="TOML config path")
+    copilot_models.add_argument("--json", action="store_true")
+    copilot_models.set_defaults(func=cmd_copilot_models)
     return p
 
 
