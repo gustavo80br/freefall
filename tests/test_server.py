@@ -124,7 +124,8 @@ def test_nack_stops_pending_and_requires_fresh_frame():
             await until(ws, "computer.commands")
             await send(ws, "computer.input.nack", scope="user-input", cmd_ids=[])
             await until(ws, "computer.label.updated", label="Paused")
-            await until(ws, "task.updated", state="stopped")
+            stopped = await until(ws, "task.updated", state="stopped")
+            assert stopped["notes"][-1] == "Stopped because you used the mouse or keyboard."
             assert not s.pending and s.job.done()
             await send(ws, "input.text.append", text="retry")
             await until(ws, "computer.label.updated", label="Thinking")
@@ -135,6 +136,39 @@ def test_nack_stops_pending_and_requires_fresh_frame():
             assert (await until(ws, "computer.commands"))["cmds"][0]["seq"] == 18
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("scope", "reason"),
+    [
+        ("user-input", "Stopped because you used the mouse or keyboard."),
+        ("escape", "Stopped by Esc or the Stop button."),
+    ],
+)
+def test_interruption_before_first_command_records_reason_in_history(monkeypatch, scope, reason, capsys):
+    ready = asyncio.Event()
+
+    class Planner(FakeProvider):
+        async def stream(self, *a, **kw):
+            ready.set()
+            await asyncio.Event().wait()
+            yield 'done "never reached"'
+
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
+
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="Synthetic research request")
+            await ready.wait()
+            await send(ws, "computer.input.nack", scope=scope, cmd_ids=[])
+            stopped = await until(ws, "task.updated", state="stopped")
+            assert stopped["notes"] == [reason]
+            assert s.job.done() and not s.pending
+            assert not s.planning
+            assert s.tasks.notes(stopped["task_id"]) == [reason]
+
+    asyncio.run(run())
+    assert reason in capsys.readouterr().err
 
 
 def test_held_modifier_runs_without_confirmation_but_delete_asks(monkeypatch):
